@@ -1,0 +1,87 @@
+name: Build LMC Recorder (MC 26.3)
+
+# Repo mein sirf source ZIP (LMC-Recorder-src-*.zip) + ye file (.github/workflows/build.yml) daalo.
+# Push karte hi: zip extract -> Gradle build -> jar Actions "Artifacts" aur "Releases > latest" mein mil jata hai.
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Find + extract the source zip
+        id: src
+        shell: bash
+        run: |
+          set -e
+          ZIP=$(find . -maxdepth 3 -iname '*.zip' -not -path './.git/*' | sort -V | tail -n 1)
+          if [ -z "$ZIP" ]; then echo "::error::Koi .zip nahi mili repo mein. Source zip upload karo."; exit 1; fi
+          echo "Using zip: $ZIP"
+          rm -rf _src && mkdir _src
+          unzip -q -o "$ZIP" -d _src
+          BG=$(find _src -name build.gradle -not -path '*/node_modules/*' | head -n 1)
+          if [ -z "$BG" ]; then echo "::error::Zip ke andar build.gradle nahi mili."; exit 1; fi
+          DIR=$(dirname "$BG")
+          echo "Project dir: $DIR"
+          echo "dir=$DIR" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Java 25
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+
+      - name: Set up Gradle (latest, MC 26.x needs Gradle 9+)
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: current
+
+      - name: Use newest Fabric Loom (falls back to the version in gradle.properties)
+        shell: bash
+        working-directory: ${{ steps.src.outputs.dir }}
+        run: |
+          set +e
+          META=$(curl -fsSL https://maven.fabricmc.net/net/fabricmc/fabric-loom/net.fabricmc.fabric-loom.gradle.plugin/maven-metadata.xml)
+          LATEST=$(echo "$META" | sed -n 's:.*<latest>\(.*\)</latest>.*:\1:p' | head -n 1)
+          [ -z "$LATEST" ] && LATEST=$(echo "$META" | sed -n 's:.*<release>\(.*\)</release>.*:\1:p' | head -n 1)
+          if [ -n "$LATEST" ]; then
+            echo "Loom -> $LATEST"
+            sed -i "s/^loom_version=.*/loom_version=$LATEST/" gradle.properties
+          else
+            echo "Loom version not fetched, keeping gradle.properties value"
+          fi
+          cat gradle.properties
+
+      - name: Build jar
+        working-directory: ${{ steps.src.outputs.dir }}
+        run: gradle build --no-daemon --stacktrace
+
+      - name: Collect jar
+        shell: bash
+        run: |
+          mkdir -p out
+          find "${{ steps.src.outputs.dir }}/build/libs" -name '*.jar' ! -name '*-sources.jar' ! -name '*-dev.jar' ! -name '*-javadoc.jar' -exec cp {} out/ \;
+          ls -la out
+          [ -n "$(ls out/*.jar 2>/dev/null)" ] || { echo "::error::Koi jar nahi bani"; exit 1; }
+
+      - name: Upload jar (Actions > run > Artifacts)
+        uses: actions/upload-artifact@v4
+        with:
+          name: LMC-Recorder-mc26.3-jar
+          path: out/*.jar
+
+      - name: Publish to Releases > latest
+        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: LMC Recorder (latest build)
+          files: out/*.jar
+          
